@@ -45,6 +45,8 @@ class pdf extends Fpdi {
     protected $currentpage = 0;
     /** @var int the total number of pages in the PDF being processed */
     protected $pagecount = 0;
+    /** @var bool whether get_images() throws on a renderer failure instead of generating error images */
+    protected $throwonrenderererror = false;
     /** @var float used to scale the pixel position of annotations (in the database) to the position in the final PDF */
     protected $scale = 0.0;
     /** @var string the path in which to store generated page images */
@@ -76,6 +78,8 @@ class pdf extends Fpdi {
     const BLANK_PDF = '/mod/assign/feedback/editpdf/fixtures/blank.pdf';
     /** Page image file name prefix*/
     const IMAGE_PAGE = 'image_page';
+    /** Grace period in seconds between the SIGTERM and SIGKILL when terminating a timed-out process. */
+    const GS_TERMINATE_GRACE = 10;
     /**
      * Get the name of the font to use in generated PDF files.
      * If $CFG->pdfexportfont is set - use it, otherwise use "freesans" as this
@@ -548,7 +552,17 @@ class pdf extends Fpdi {
 
         $imagefile = $this->imagefolder . '/' . self::IMAGE_PAGE;
         $command = $this->get_command_for_image(-1, $imagefile);
-        exec($command);
+        try {
+            static::run_gs($command, $this->filename);
+        } catch (\moodle_exception $e) {
+            // A killed renderer can leave partial images behind; discard them.
+            array_map('unlink', glob($this->imagefolder . '/' . self::IMAGE_PAGE . '*.png'));
+            if ($this->throwonrenderererror) {
+                throw $e;
+            }
+            // GS failed or timed out; the loop below will produce error images for all pages.
+            debugging($e->getMessage(), DEBUG_NORMAL);
+        }
         $images = array();
         for ($i = 0; $i < $this->pagecount; $i++) {
             // Image file is created from 1, so need to change to 0.
@@ -572,6 +586,15 @@ class pdf extends Fpdi {
     }
 
     /**
+     * Make get_images() throw the renderer failure (e.g. timeout) instead of falling back to error images.
+     *
+     * @param bool $throw
+     */
+    public function set_throw_on_renderer_error(bool $throw = true): void {
+        $this->throwonrenderererror = $throw;
+    }
+
+    /**
      * Generate an image of the specified page in the PDF
      * @param int $pageno the page to generate the image of
      * @throws \moodle_exception
@@ -592,11 +615,19 @@ class pdf extends Fpdi {
 
         if ($generate) {
             $command = $this->get_command_for_image($pageno, $imagefile);
-            $output = null;
-            $result = exec($command, $output);
+            $output = [];
+            try {
+                static::run_gs($command, $this->filename, $output);
+            } catch (\moodle_exception $e) {
+                // Fall through to the file check below which generates a detailed error.
+                debugging($e->getMessage(), DEBUG_DEVELOPER);
+                // A killed renderer can leave a partial image behind; discard it.
+                @unlink($imagefile);
+            }
             if (!file_exists($imagefile)) {
+                $result = !empty($output) ? end($output) : '';
                 $fullerror = '<pre>'.get_string('command', 'assignfeedback_editpdf')."\n";
-                $fullerror .= $command . "\n\n";
+                $fullerror .= implode(' ', array_map('escapeshellarg', $command)) . "\n\n";
                 $fullerror .= get_string('result', 'assignfeedback_editpdf')."\n";
                 $fullerror .= htmlspecialchars($result, ENT_COMPAT) . "\n\n";
                 $fullerror .= get_string('output', 'assignfeedback_editpdf')."\n";
@@ -632,9 +663,9 @@ class pdf extends Fpdi {
      * from a PDF document into the $imagefile file.
      * @param int $pageno Page number to extract from document. -1 means for all pages.
      * @param string $imagefile Target filename for the PNG image as absolute path.
-     * @return string The command to use to extract a page as PNG image.
+     * @return array The command arguments to extract a page as PNG image.
      */
-    private function get_command_for_image(int $pageno, string $imagefile): string {
+    private function get_command_for_image(int $pageno, string $imagefile): array {
         global $CFG;
 
         // First, quickest convertion option.
@@ -651,28 +682,36 @@ class pdf extends Fpdi {
      * from a PDF document into the $imagefile file.
      * @param int $pageno Page number to extract from document. -1 means for all pages.
      * @param string $imagefile Target filename for the PNG image as absolute path.
-     * @return string The pdftoppm command to use to extract a page as PNG image.
+     * @return array The pdftoppm command arguments to extract a page as PNG image.
      */
-    private function get_pdftoppm_command_for_image(int $pageno, string $imagefile): string {
+    private function get_pdftoppm_command_for_image(int $pageno, string $imagefile): array {
         global $CFG;
-        $pdftoppmexec = \escapeshellarg($CFG->pathtopdftoppm);
-        $imageres = \escapeshellarg(100);
-        $filename = \escapeshellarg($this->filename);
-        $pagenoinc = \escapeshellarg($pageno + 1);
+        $command = [
+            $CFG->pathtopdftoppm,
+            '-q',
+            '-r', '100',
+        ];
         if ($pageno >= 0) {
             // Convert 1 page.
-            $imagefile = substr($imagefile, 0, -4); // Pdftoppm tool automatically adds extension file.
-            $frompageno = $pagenoinc;
-            $topageno = $pagenoinc;
-            $singlefile = '-singlefile';
+            $imagefile = substr($imagefile, 0, -4); // Pdftoppm tool automatically adds file extension.
+            $pagenoinc = $pageno + 1;
+            $command[] = '-f';
+            $command[] = (string)$pagenoinc;
+            $command[] = '-l';
+            $command[] = (string)$pagenoinc;
+            $command[] = '-png';
+            $command[] = '-singlefile';
         } else {
             // Convert all pages at once.
-            $frompageno = 1;
-            $topageno = $this->pagecount;
-            $singlefile = '';
+            $command[] = '-f';
+            $command[] = '1';
+            $command[] = '-l';
+            $command[] = (string)$this->pagecount;
+            $command[] = '-png';
         }
-        $imagefilearg = \escapeshellarg($imagefile);
-        return "$pdftoppmexec -q -r $imageres -f $frompageno -l $topageno -png $singlefile $filename $imagefilearg";
+        $command[] = $this->filename;
+        $command[] = $imagefile;
+        return $command;
     }
 
     /**
@@ -680,28 +719,36 @@ class pdf extends Fpdi {
      * from a PDF document into the $imagefile file.
      * @param int $pageno Page number to extract from document. -1 means for all pages.
      * @param string $imagefile Target filename for the PNG image as absolute path.
-     * @return string The ghostscript (gs) command to use to extract a page as PNG image.
+     * @return array The ghostscript (gs) command arguments to extract a page as PNG image.
      */
-    private function get_gs_command_for_image(int $pageno, string $imagefile): string {
+    private function get_gs_command_for_image(int $pageno, string $imagefile): array {
         global $CFG;
-        $gsexec = \escapeshellarg($CFG->pathtogs);
-        $imageres = \escapeshellarg(100);
-        $imagefilearg = \escapeshellarg($imagefile);
-        $filename = \escapeshellarg($this->filename);
-        $pagenoinc = \escapeshellarg($pageno + 1);
+        $command = [
+            $CFG->pathtogs,
+            '-q',
+            '-sDEVICE=png16m',
+            '-dSAFER',
+            '-dBATCH',
+            '-dNOPAUSE',
+            '-r100',
+        ];
         if ($pageno >= 0) {
             // Convert 1 page.
-            $firstpage = $pagenoinc;
-            $lastpage = $pagenoinc;
+            $command[] = '-dFirstPage=' . ($pageno + 1);
+            $command[] = '-dLastPage=' . ($pageno + 1);
         } else {
-            // Convert all pages at once. Ensure that %d is not replaced by escapeshellarg on Windows systems.
-            $imagefilearg = \escapeshellarg($imagefile);
-            $imagefilearg = substr($imagefilearg, 0, -1) . '%d.png' . substr($imagefilearg, -1);
-            $firstpage = 1;
-            $lastpage = $this->pagecount;
+            // Convert all pages at once. %d is expanded by ghostscript; with no
+            // shell there is no escapeshellarg on Windows to mangle it.
+            $imagefile .= '%d.png';
+            $command[] = '-dFirstPage=1';
+            $command[] = '-dLastPage=' . $this->pagecount;
         }
-        return "$gsexec -q -sDEVICE=png16m -dSAFER -dBATCH -dNOPAUSE -r$imageres -dFirstPage=$firstpage -dLastPage=$lastpage ".
-            "-dDOINTERPOLATE -dGraphicsAlphaBits=4 -dTextAlphaBits=4 -sOutputFile=$imagefilearg $filename";
+        $command[] = '-dDOINTERPOLATE';
+        $command[] = '-dGraphicsAlphaBits=4';
+        $command[] = '-dTextAlphaBits=4';
+        $command[] = '-sOutputFile=' . $imagefile;
+        $command[] = $this->filename;
+        return $command;
     }
 
     /**
@@ -726,6 +773,7 @@ class pdf extends Fpdi {
      *
      * @param   string $tempsrc The path to the file on disk.
      * @return  string path to copy or converted pdf (false == fail)
+     * @throws \moodle_exception errorgstimeout if the renderer timed out; the file is not incompatible, so it must not be dropped.
      */
     public static function ensure_pdf_file_compatible($tempsrc) {
         global $CFG;
@@ -733,13 +781,27 @@ class pdf extends Fpdi {
         $temparea = make_request_directory();
         $tempdst = $temparea . "/target.pdf";
 
-        $gsexec = \escapeshellarg($CFG->pathtogs);
-        $tempdstarg = \escapeshellarg($tempdst);
-        $tempsrcarg = \escapeshellarg($tempsrc);
-        $command = "$gsexec -q -sDEVICE=pdfwrite -dPreserveAnnots=false -dSAFER -dBATCH -dNOPAUSE -dCompatibilityLevel=1.4 "
-            . "-sOutputFile=$tempdstarg $tempsrcarg";
+        $command = [
+            $CFG->pathtogs,
+            '-q',
+            '-sDEVICE=pdfwrite',
+            '-dPreserveAnnots=false',
+            '-dSAFER',
+            '-dBATCH',
+            '-dNOPAUSE',
+            '-dCompatibilityLevel=1.4',
+            '-sOutputFile=' . $tempdst,
+            $tempsrc,
+        ];
 
-        exec($command);
+        try {
+            static::run_gs($command, $tempsrc);
+        } catch (\moodle_exception $e) {
+            if ($e->errorcode === 'errorgstimeout') {
+                throw $e;
+            }
+            return false;
+        }
         if (!file_exists($tempdst)) {
             // Something has gone wrong in the conversion.
             return false;
@@ -761,6 +823,104 @@ class pdf extends Fpdi {
         }
 
         return $tempdst;
+    }
+
+    /**
+     * Runs a ghostscript command via proc_open, enforcing a timeout if configured.
+     *
+     * The command is passed as an argument array so proc_open starts the
+     * executable directly without an intermediate shell (sh -c / cmd.exe).
+     * This matters for the timeout: proc_terminate() then kills the actual
+     * ghostscript process instead of only the shell wrapper, which would
+     * otherwise survive as an orphan on Windows.
+     *
+     * Stdout is redirected to a temporary file and stderr to the null device, instead of pipes. A child
+     * whose output fills an OS pipe buffer blocks until the parent reads it, so pipes need draining while
+     * waiting, which needs non-blocking reads. Those are not supported on Windows pipes (PHP bug #47918),
+     * where the wait loop (and its timeout) would block instead. Files have neither problem and behave the
+     * same on every platform. Discarding stderr means only the (small, as ghostscript is run with -q)
+     * stdout can occupy disk space.
+     *
+     * @param array $command The command as an argument array. The first element is the executable,
+     *         the rest its arguments.
+     * @param string $filename The PDF filename being processed, used in exception messages.
+     * @param array $output Populated with stdout lines on completion.
+     * @return void
+     * @throws \moodle_exception If proc_open fails, the process exceeds the configured gs_timeout,
+     *         or ghostscript exits with a non-zero status.
+     */
+    protected static function run_gs(array $command, string $filename, array &$output = []): void {
+        global $CFG;
+
+        $tmpdir = make_request_directory();
+        $stdoutfile = "{$tmpdir}/stdout";
+        $descriptorspec = [
+            0 => ['pipe', 'r'],
+            1 => ['file', $stdoutfile, 'w'],
+            2 => ['file', $CFG->ostype === 'WINDOWS' ? 'NUL' : '/dev/null', 'w'],
+        ];
+
+        try {
+            $process = proc_open($command, $descriptorspec, $pipes);
+            if (!is_resource($process)) {
+                throw new \moodle_exception(
+                    'errorgsfailed',
+                    'assignfeedback_editpdf',
+                    '',
+                    (object)['file' => $filename],
+                );
+            }
+
+            fclose($pipes[0]);
+
+            $timeoutseconds = (int)get_config('assignfeedback_editpdf', 'gs_timeout');
+            $start = hrtime(true);
+
+            while (proc_get_status($process)['running']) {
+                if ($timeoutseconds > 0 && (hrtime(true) - $start) / 1e9 >= $timeoutseconds) {
+                    proc_terminate($process);
+                    // Two-stage termination: give the process GS_TERMINATE_GRACE
+                    // seconds to exit after SIGTERM, then escalate to SIGKILL.
+                    // proc_close() blocks until the child exits, so a runaway
+                    // must be dead before we call it.
+                    $killed = false;
+                    $terminatestart = hrtime(true);
+                    while (proc_get_status($process)['running']) {
+                        if (!$killed && (hrtime(true) - $terminatestart) / 1e9 >= self::GS_TERMINATE_GRACE) {
+                            proc_terminate($process, 9); // SIGKILL: cannot be caught or ignored.
+                            $killed = true;
+                        }
+                        usleep(100000); // Poll every 100ms.
+                    }
+                    proc_close($process);
+                    throw new \moodle_exception(
+                        'errorgstimeout',
+                        'assignfeedback_editpdf',
+                        '',
+                        (object)['file' => $filename, 'timeout' => $timeoutseconds],
+                    );
+                }
+
+                usleep(100000); // Poll every 100ms.
+            }
+
+            $exitcode = proc_close($process);
+            $stdout = (string)file_get_contents($stdoutfile);
+        } finally {
+            // The child is dead by now on every path, so the file is not locked (Windows).
+            @unlink($stdoutfile);
+        }
+
+        $output = array_values(array_filter(explode("\n", trim($stdout)), fn($line) => $line !== ''));
+
+        if ($exitcode !== 0) {
+            throw new \moodle_exception(
+                'errorgsfailed',
+                'assignfeedback_editpdf',
+                '',
+                (object)['file' => $filename],
+            );
+        }
     }
 
     /**

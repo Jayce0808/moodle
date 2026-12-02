@@ -384,6 +384,30 @@ EOD;
         return $document->get_page_count();
     }
 
+    /** @var bool whether a renderer failure should be thrown instead of replaced by error images */
+    protected static $failonrenderererror = false;
+
+    /**
+     * Generate the page images for a background conversion.
+     *
+     * Unlike get_page_images_for_attempt(), a renderer failure (e.g. timeout) is thrown rather than
+     * stored as error images, so the calling task fails and is retried.
+     *
+     * @param int|\assign $assignment
+     * @param int $userid
+     * @param int $attemptnumber (-1 means latest attempt)
+     * @throws \moodle_exception
+     */
+    public static function convert_page_images_for_attempt($assignment, $userid, $attemptnumber): void {
+        self::$failonrenderererror = true;
+        try {
+            self::get_page_images_for_attempt($assignment, $userid, $attemptnumber, false);
+            self::get_page_images_for_attempt($assignment, $userid, $attemptnumber, true);
+        } finally {
+            self::$failonrenderererror = false;
+        }
+    }
+
     /**
      * This function will generate and return a list of the page images from a pdf.
      * @param int|\assign $assignment
@@ -438,7 +462,13 @@ EOD;
         $fs->delete_area_files($record->contextid, $record->component, $record->filearea, $record->itemid);
 
         $files = array();
-        $images = $pdf->get_images();
+        $pdf->set_throw_on_renderer_error(self::$failonrenderererror);
+        try {
+            $images = $pdf->get_images();
+        } catch (\moodle_exception $e) {
+            $pdf->Close();
+            throw $e;
+        }
         for ($i = 0; $i < $pagecount; $i++) {
             try {
                 if (empty($images[$i])) {
