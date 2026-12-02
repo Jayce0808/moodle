@@ -36,6 +36,8 @@ require_once($CFG->dirroot . '/mod/assign/tests/generator.php');
 #[\PHPUnit\Framework\Attributes\CoversClass(\assignfeedback_editpdf\task\convert_submission::class)]
 #[\PHPUnit\Framework\Attributes\CoversMethod(\core_files\conversion::class, 'get_conversions_for_file')]
 #[\PHPUnit\Framework\Attributes\CoversClass(\assignfeedback_editpdf\event\observer::class)]
+#[\PHPUnit\Framework\Attributes\CoversClass(document_services::class)]
+#[\PHPUnit\Framework\Attributes\CoversClass(pdf::class)]
 final class feedback_test extends \advanced_testcase {
 
     // Use the generator helper.

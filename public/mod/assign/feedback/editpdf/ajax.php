@@ -178,6 +178,11 @@ if ($action === 'pollconversions') {
     } catch (\Throwable $e) {
         // Release lock, and re-throw exception.
         $lock->release();
+        if ($e instanceof \moodle_exception && $e->errorcode === 'errorgstimeout') {
+            // The PDFs could not be prepared in time; the grader shows its "cannot open the PDF" alert.
+            echo json_encode(['error' => $e->getMessage()]);
+            die();
+        }
         throw $e;
     }
 

@@ -1,0 +1,10 @@
+issueNumber: MDL-64585
+notes:
+  assignfeedback_editpdf:
+    - message: >-
+        Added a configurable PDF rendering timeout (gs_timeout) to
+        prevent high-resolution or complex PDFs from blocking the conversion
+        queue indefinitely. A renderer timeout now fails the background
+        conversion task so that it is retried. The timeout is disabled by default (0),
+        so existing sites are not protected until an administrator sets it.
+      type: improved
